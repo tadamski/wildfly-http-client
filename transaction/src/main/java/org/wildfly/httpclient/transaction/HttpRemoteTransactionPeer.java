@@ -27,6 +27,7 @@ import static org.wildfly.httpclient.transaction.Constants.XID_LIST;
 import io.undertow.client.ClientRequest;
 import org.jboss.marshalling.Unmarshaller;
 import org.wildfly.httpclient.common.HttpMarshallerFactory;
+import org.wildfly.httpclient.common.HttpStickinessHelper;
 import org.wildfly.httpclient.common.HttpTargetContext;
 import org.wildfly.security.auth.client.AuthenticationConfiguration;
 import org.wildfly.security.auth.client.AuthenticationContext;
@@ -71,6 +72,23 @@ public class HttpRemoteTransactionPeer implements RemoteTransactionPeer {
             xaException.initCause(e);
             throw xaException;
         }
+    }
+
+    // The next two methods implement RemoteTransactionPeer.lookupXid(Xid, String) and getRouteHint(Xid), which are
+    // newer than the wildfly-transaction-client this module is compiled against. They carry no @Override on
+    // purpose: with an older transaction client they are simply never called.
+    public SubordinateTransactionControl lookupXid(Xid xid, String routeHint) throws XAException {
+        try {
+            return new HttpSubordinateTransactionHandle(xid, targetContext, getSslContext(targetContext.getUri()), getAuthenticationConfiguration(targetContext.getUri()), routeHint);
+        } catch (GeneralSecurityException e) {
+            XAException xaException = new XAException(XAException.XAER_RMFAIL);
+            xaException.initCause(e);
+            throw xaException;
+        }
+    }
+
+    public String getRouteHint(Xid xid) {
+        return targetContext.getTransactionStickyRoute(HttpStickinessHelper.stickinessKey(xid.getFormatId(), xid.getGlobalTransactionId()));
     }
 
     @Override

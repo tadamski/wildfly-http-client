@@ -63,8 +63,18 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
     private final Xid id;
     private final SSLContext sslContext;
     private final AuthenticationConfiguration authenticationConfiguration;
+    private final String routeHint;
 
     HttpSubordinateTransactionHandle(final Xid id, final HttpTargetContext targetContext, SSLContext sslContext, AuthenticationConfiguration authenticationConfiguration) {
+        this(id, targetContext, sslContext, authenticationConfiguration, null);
+    }
+
+    /**
+     * @param routeHint the node that holds the branch, remembered from before a restart, used when this client no
+     *                  longer knows the route of the transaction. May be {@code null}.
+     */
+    HttpSubordinateTransactionHandle(final Xid id, final HttpTargetContext targetContext, SSLContext sslContext, AuthenticationConfiguration authenticationConfiguration, String routeHint) {
+        this.routeHint = routeHint;
         this.id = id;
         this.targetContext = targetContext;
         this.sslContext = sslContext;
@@ -165,7 +175,7 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
         final Marshaller marshaller = marshallerFactory.createMarshaller(result);
         if (marshaller != null) {
             targetContext.sendRequest(request, sslContext, authenticationConfiguration,
-                    xidHttpBodyEncoder(marshaller, id), new SubordinateTransactionStickinessHandler(targetContext, id), emptyHttpBodyDecoder(result, resultFunction), result::completeExceptionally, null, null);
+                    xidHttpBodyEncoder(marshaller, id), new SubordinateTransactionStickinessHandler(targetContext, id, routeHint), emptyHttpBodyDecoder(result, resultFunction), result::completeExceptionally, null, null);
         }
         try {
             try {
@@ -190,15 +200,22 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
     public static class SubordinateTransactionStickinessHandler implements HttpTargetContext.HttpStickinessHandler {
         private final HttpTargetContext targetContext;
         private final Xid xid;
+        private final String routeHint;
 
         public SubordinateTransactionStickinessHandler() {
             this.targetContext = null;
             this.xid = null;
+            this.routeHint = null;
         }
 
         public SubordinateTransactionStickinessHandler(HttpTargetContext targetContext, Xid xid) {
+            this(targetContext, xid, null);
+        }
+
+        SubordinateTransactionStickinessHandler(HttpTargetContext targetContext, Xid xid, String routeHint) {
             this.targetContext = targetContext;
             this.xid = xid;
+            this.routeHint = routeHint;
         }
 
         @Override
@@ -212,6 +229,11 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
             if (route != null && sessionId != null) {
                 HttpStickinessHelper.addEncodedSessionID(request, sessionId, route);
                 HttpStickinessHelper.addStrictStickinessHost(request, route);
+            } else if (routeHint != null) {
+                // This client restarted and forgot the route; only the node name that was stored with the
+                // transaction is left. There is no session id, so a load balancer cannot be steered, but the
+                // node holding the branch refuses a request addressed to a different node.
+                HttpStickinessHelper.addStrictStickinessHost(request, routeHint);
             }
         }
 

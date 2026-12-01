@@ -20,6 +20,7 @@ package org.wildfly.httpclient.transaction;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -403,6 +404,58 @@ public class SimpleTransactionOperationsTestCase {
         }
 
         assertEquals("Exactly one attempt must have been served", 1, commits.get());
+    }
+
+    /**
+     * After a restart of the coordinator the client no longer knows the route; only the hint that was stored with
+     * the transaction is left. The hint alone must be enough for the wrong node to refuse.
+     */
+    @Test
+    public void testCommitWithRememberedHintIsRefusedByAnotherNode() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-b");
+        final TestTransaction transaction = new TestTransaction();
+        transactions.put(transaction.getXid(), transaction);
+        final SubordinateTransactionControl control = hintedControl(transaction.getXid(), "node-a");
+        commits.set(0);
+
+        try {
+            control.commit(false);
+            fail("A commit addressed to another node must not succeed");
+        } catch (XAException e) {
+            assertEquals(XAException.XAER_RMFAIL, e.errorCode);
+            assertTrue(e.getMessage(), e.getMessage().startsWith(Constants.MISDIRECTED_REQUEST));
+        }
+        assertEquals(0, commits.get());
+    }
+
+    @Test
+    public void testCommitWithRememberedHintIsServedByTheOwner() throws Exception {
+        System.setProperty(NODE_NAME_PROPERTY, "node-a");
+        final TestTransaction transaction = new TestTransaction();
+        transactions.put(transaction.getXid(), transaction);
+        final SubordinateTransactionControl control = hintedControl(transaction.getXid(), "node-a");
+        commits.set(0);
+
+        control.commit(false);
+        assertEquals(1, commits.get());
+    }
+
+    @Test
+    public void testPeerReportsTheRouteOfATransaction() throws Exception {
+        final HttpTargetContext targetContext =
+                WildflyHttpContext.getCurrent().getTargetContext(new URI(HTTPTestServer.getDefaultServerURL()));
+        final Xid xid = new TestTransaction().getXid();
+        final HttpRemoteTransactionPeer peer = new HttpRemoteTransactionPeer(targetContext, null, null);
+        assertNull(peer.getRouteHint(xid));
+        targetContext.setTransactionStickiness(HttpStickinessHelper.stickinessKey(xid.getFormatId(), xid.getGlobalTransactionId()), "node-a", "session");
+        assertEquals("node-a", peer.getRouteHint(xid));
+        targetContext.clearTransactionStickiness(HttpStickinessHelper.stickinessKey(xid.getFormatId(), xid.getGlobalTransactionId()));
+    }
+
+    private SubordinateTransactionControl hintedControl(final Xid xid, final String hint) throws Exception {
+        final HttpTargetContext targetContext =
+                WildflyHttpContext.getCurrent().getTargetContext(new URI(HTTPTestServer.getDefaultServerURL()));
+        return new HttpRemoteTransactionPeer(targetContext, null, null).lookupXid(xid, hint);
     }
 
     private SubordinateTransactionControl pinnedControl(final String route) throws Exception {
