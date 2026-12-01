@@ -136,7 +136,9 @@ final class ServerHandlers {
                 unmarshaller.finish();
             }
 
-            final ImportResult<LocalTransaction> transaction = ctx.findOrImportTransaction(simpleXid, 0, true);
+            final ImportResult<LocalTransaction> transaction = importsUnknownTransaction()
+                    ? ctx.findOrImportTransaction(simpleXid, 0)
+                    : ctx.findOrImportTransaction(simpleXid, 0, true);
             if (transaction == null) {
                 throw new XAException(XAException.XAER_NOTA);
             }
@@ -147,6 +149,15 @@ final class ServerHandlers {
         }
 
         protected void handleImpl(HttpServerExchange exchange, ImportResult<LocalTransaction> localTransactionImportResult) throws Exception {}
+
+        /**
+         * Whether a request for a transaction that this node does not know imports it, instead of failing with
+         * {@code XAER_NOTA}. Only {@code beforeCompletion} does: a client may enlist a node in a transaction
+         * before any request of that transaction reached it, for example when the first invocation failed.
+         */
+        protected boolean importsUnknownTransaction() {
+            return false;
+        }
 
         /**
          * Refuses a request that the client addressed to another node, before it touches any transaction.
@@ -267,6 +278,11 @@ final class ServerHandlers {
     private static final class XABeforeCompletionHandler extends AbstractTransactionHandler {
         private XABeforeCompletionHandler(final LocalTransactionContext ctx) {
             super(ctx);
+        }
+
+        @Override
+        protected boolean importsUnknownTransaction() {
+            return true;
         }
 
         @Override

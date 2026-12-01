@@ -151,7 +151,8 @@ public class SimpleTransactionOperationsTestCase {
                 return new XAImporter() {
 
                     public ImportResult<?> findOrImportTransaction(Xid xid, int timeout) throws XAException {
-                        TestTransaction existing = transactions.get(xid);
+                        final TestTransaction known = transactions.get(xid);
+                        final TestTransaction existing = known != null ? known : new TestTransaction();
 
                         return new ImportResult<Transaction>(existing, new SubordinateTransactionControl() {
                             @Override
@@ -438,6 +439,39 @@ public class SimpleTransactionOperationsTestCase {
 
         control.commit(false);
         assertEquals(1, commits.get());
+    }
+
+    /**
+     * A client may enlist a node before any request of the transaction reached it, for example when the first
+     * invocation failed. The later {@code beforeCompletion} must then import the transaction, not fail.
+     */
+    @Test
+    public void testBeforeCompletionForUnknownTransactionIsServed() throws Exception {
+        final SubordinateTransactionControl control = controlOfUnknownTransaction();
+
+        control.beforeCompletion();
+    }
+
+    /** Recovery relies on this: a node that does not know the transaction must say so, not import it. */
+    @Test
+    public void testCommitForUnknownTransactionIsNotFound() throws Exception {
+        final SubordinateTransactionControl control = controlOfUnknownTransaction();
+        commits.set(0);
+
+        try {
+            control.commit(false);
+            fail("A commit of an unknown transaction must not succeed");
+        } catch (XAException e) {
+            assertEquals(XAException.XAER_NOTA, e.errorCode);
+        }
+        assertEquals(0, commits.get());
+    }
+
+    private SubordinateTransactionControl controlOfUnknownTransaction() throws Exception {
+        final HttpTargetContext targetContext =
+                WildflyHttpContext.getCurrent().getTargetContext(new URI(HTTPTestServer.getDefaultServerURL()));
+        final Xid xid = new TestTransaction().getXid();
+        return new HttpRemoteTransactionPeer(targetContext, null, null).lookupXid(xid);
     }
 
     @Test
