@@ -23,6 +23,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
+import org.jboss.ejb.client.Affinity;
 import org.jboss.ejb.client.SessionID;
 import org.jboss.ejb.server.Association;
 import org.jboss.ejb.server.CancelHandle;
@@ -53,6 +54,13 @@ public class EJBTestServer extends HTTPTestServer {
 
     private static volatile TestEJBHandler handler;
 
+    /** When set, reported to the invocation request after each invocation, as the container does for a clustered session. */
+    private static volatile Affinity reportedStrongAffinity;
+
+    public static void setReportedStrongAffinity(Affinity affinity) {
+        EJBTestServer.reportedStrongAffinity = affinity;
+    }
+
     public EJBTestServer(Class<?> klass) throws InitializationError {
         super(klass);
     }
@@ -78,6 +86,10 @@ public class EJBTestServer extends HTTPTestServer {
                     getWorker().execute(() -> {
                         try {
                             Object result = handler.handle(request, resolvedInvocation.getSessionAffinity(), out, invocationRequest.getMethodLocator(), handle, resolvedInvocation.getAttachments());
+                            final Affinity strongAffinity = reportedStrongAffinity;
+                            if (strongAffinity != null) {
+                                invocationRequest.updateStrongAffinity(strongAffinity);
+                            }
                             if (out.getSessionAffinity() != null) {
                                 resolvedInvocation.getExchange().setResponseCookie(new CookieImpl("JSESSIONID", out.getSessionAffinity()));
                             }
@@ -94,6 +106,10 @@ public class EJBTestServer extends HTTPTestServer {
 
             @Override
             public CancelHandle receiveSessionOpenRequest(@NotNull SessionOpenRequest sessionOpenRequest) {
+                final Affinity strongAffinity = reportedStrongAffinity;
+                if (strongAffinity != null) {
+                    sessionOpenRequest.updateStrongAffinity(strongAffinity);
+                }
                 sessionOpenRequest.convertToStateful(SessionID.createSessionID("SFSB_ID".getBytes(StandardCharsets.UTF_8)));
                 return null;
             }

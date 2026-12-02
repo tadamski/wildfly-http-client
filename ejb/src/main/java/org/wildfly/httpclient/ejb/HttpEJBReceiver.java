@@ -476,12 +476,11 @@ class HttpEJBReceiver extends EJBReceiver {
                     if (route != null) {
                         String nodeSessionID = HttpStickinessHelper.getSessionIDForNode(node2SessionId, uri, route);
                         if (nodeSessionID != null) {
-                            // Only the session cookie, no StrictStickinessHost: outside a transaction the node is a
-                            // preference. If it is gone, the load balancer must be free to send the call to another
-                            // member of the cluster, which has a replica of the session. A node refuses a request
-                            // that names another node (ServerHandlers), so naming it here would turn every failover
-                            // into an error. Inside a transaction the node is binding, see above.
+                            // URIAffinity is only set when the server declared the session bound to its node
+                            // (StrictStickinessResult: success, see processResponse). A session that the server keeps
+                            // cluster-wide gets a NodeAffinity, handled above, which sends the cookie only.
                             HttpStickinessHelper.addEncodedSessionID(request, nodeSessionID, route);
+                            HttpStickinessHelper.addStrictStickinessHost(request, route);
                         }
                     }
                 }

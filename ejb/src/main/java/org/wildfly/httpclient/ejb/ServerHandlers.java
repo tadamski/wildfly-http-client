@@ -51,13 +51,13 @@ import jakarta.ejb.NoSuchEJBException;
 import jakarta.transaction.SystemException;
 import jakarta.transaction.Transaction;
 import org.jboss.ejb.client.Affinity;
+import org.jboss.ejb.client.ClusterAffinity;
 import org.jboss.ejb.client.EJBClient;
 import org.jboss.ejb.client.EJBIdentifier;
 import org.jboss.ejb.client.EJBHomeLocator;
 import org.jboss.ejb.client.EJBLocator;
 import org.jboss.ejb.client.EJBMethodLocator;
 import org.jboss.ejb.client.EJBModuleIdentifier;
-import org.jboss.ejb.client.NodeAffinity;
 import org.jboss.ejb.client.SessionID;
 import org.jboss.ejb.client.StatefulEJBLocator;
 import org.jboss.ejb.client.StatelessEJBLocator;
@@ -100,6 +100,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Utility class providing factory methods for creating server-side handlers of Remote EJB over HTTP protocol.
@@ -198,7 +199,8 @@ final class ServerHandlers {
                     encodedHTTPSessionID = HttpStickinessHelper.getEncodedSessionID(exchange);
                 }
 
-                String actualHost = System.getProperty("jboss.node.name");
+                // the same default that names this node in the cookie and in the strict stickiness headers it sends
+                String actualHost = System.getProperty("jboss.node.name", "localhost");
                 String intendedHost = null;
                 if (HttpStickinessHelper.hasStrictStickinessHost(exchange)) {
                     intendedHost = HttpStickinessHelper.getStrictStickinessHost(exchange);
@@ -301,7 +303,8 @@ final class ServerHandlers {
                                     throw new IllegalStateException(e); //TODO: what to do here?
                                 }
                             }
-                            return new ResolvedInvocation(contextData, methodParams, locator, exchange, marshaller, sessionAffinity, strongAffinity, weakAffinity, transaction, identifier);
+                            // The container reports the strong affinity after the invocation, so it is read when the response is written
+                            return new ResolvedInvocation(contextData, methodParams, locator, exchange, marshaller, sessionAffinity, () -> strongAffinity, weakAffinity, transaction, identifier);
                         } catch (IOException | ClassNotFoundException e) {
                             throw e;
                         } catch (Throwable e) {
@@ -413,12 +416,12 @@ final class ServerHandlers {
             private final HttpServerExchange exchange;
             private final Marshaller marshaller;
             private final String sessionAffinity;
-            private final Affinity strongAffinity;
+            private final Supplier<Affinity> strongAffinity;
             private final Affinity weakAffinity;
             private final Transaction transaction;
             private final InvocationIdentifier identifier;
 
-            public ResolvedInvocation(Map<String, Object> contextData, Object[] methodParams, EJBLocator<?> locator, HttpServerExchange exchange, Marshaller marshaller, String sessionAffinity, Affinity strongAffinity, Affinity weakAffinity, Transaction transaction, final InvocationIdentifier identifier) {
+            public ResolvedInvocation(Map<String, Object> contextData, Object[] methodParams, EJBLocator<?> locator, HttpServerExchange exchange, Marshaller marshaller, String sessionAffinity, Supplier<Affinity> strongAffinity, Affinity weakAffinity, Transaction transaction, final InvocationIdentifier identifier) {
                 this.contextData = contextData;
                 this.methodParams = methodParams;
                 this.locator = locator;
@@ -461,7 +464,7 @@ final class ServerHandlers {
             }
 
             public Affinity getStrongAffinity() {
-                return strongAffinity;
+                return strongAffinity.get();
             }
 
             @Override
@@ -500,8 +503,13 @@ final class ServerHandlers {
                                 String newSessionId = sessionIdGenerator.createSessionId();
                                 HttpStickinessHelper.addEncodedSessionID(exchange, newSessionId, node);
                             }
-                            HttpStickinessHelper.addStrictStickinessHost(exchange, node);
-                            HttpStickinessHelper.addStrictStickinessResult(exchange, "success");
+                            // A session that the container keeps cluster-wide (strong affinity is a ClusterAffinity) may be
+                            // served by another member, so the client must not insist on this node. Any other session lives
+                            // on this node only: say so, and the client will name this node in every later request.
+                            if (!(getStrongAffinity() instanceof ClusterAffinity)) {
+                                HttpStickinessHelper.addStrictStickinessHost(exchange, node);
+                                HttpStickinessHelper.addStrictStickinessResult(exchange, "success");
+                            }
                         }
                     }
 
@@ -775,7 +783,10 @@ final class ServerHandlers {
                         if (ver.handler() == Version.Handler.VERSION_3) {
                             final String node = System.getProperty("jboss.node.name", "localhost");
                             HttpStickinessHelper.addEncodedSessionID(exchange, serverSessionID, node);
-                            if (strongAffinity instanceof NodeAffinity || hasTransaction()) {
+                            // Strict for a transaction, and for a session that lives on this node only. The container does not
+                            // report a NodeAffinity, so "not cluster-wide" is the test. A cluster-wide session may be served by
+                            // another member, so the client must not insist on this node.
+                            if (transaction != null || !(strongAffinity instanceof ClusterAffinity)) {
                                 HttpStickinessHelper.addStrictStickinessHost(exchange, node);
                                 HttpStickinessHelper.addStrictStickinessResult(exchange, "success");
                             }
