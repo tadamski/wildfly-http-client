@@ -445,10 +445,12 @@ class HttpEJBReceiver extends EJBReceiver {
                 // proxy-scoped weak affinity (which is unreliable for SLSBs and leaks across transaction cycles).
                 ConcurrentMap<URI, String> pinMap = getOrCreateTransactionURIMap(context.getTransaction(), TXN_CONFIRMED_STICKINESS_MAP);
                 String route = pinMap.get(uri);
-                // On the first call of the transaction there is no confirmed pin yet. Fall back to the weak affinity
-                // (e.g. a node established during SFSB session creation) so that first call still lands on the
-                // session's node; this is best-effort only and is never enforced.
-                if (route == null && weakAffinity instanceof URIAffinity) {
+                // On the first call of the transaction there is no confirmed pin yet. For a stateful bean fall back to
+                // the weak affinity (e.g. a node established during SFSB session creation) so that first call still
+                // lands on the session's node; this is best-effort only and is never enforced. A stateless proxy keeps
+                // the node of its previous transaction as weak affinity, so it must not be used here: every
+                // transaction would start on the same node.
+                if (route == null && locator instanceof StatefulEJBLocator && weakAffinity instanceof URIAffinity) {
                     route = ((URIAffinity) weakAffinity).getUri().getHost();
                 }
                 if (route != null) {
