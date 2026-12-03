@@ -100,6 +100,11 @@ public class HttpTargetContext extends AbstractAttachable {
     // against this same target URI cannot overwrite each other's pinned node.
     private final ConcurrentMap<String, TransactionStickiness> transactionStickiness = new ConcurrentHashMap<>();
 
+    // Per-transaction node pin: transaction key (same format as transactionStickiness) -> target URI -> node name.
+    // Unlike transactionStickiness (route + session id, for the XA completion path) this only names the node that holds
+    // the transaction branch, and it is the one store that both the naming and the EJB client modules can read and write.
+    private final ConcurrentMap<String, ConcurrentMap<URI, String>> transactionPins = new ConcurrentHashMap<>();
+
     private static ClassLoader getContextClassLoader() {
         if(System.getSecurityManager() == null) {
             return Thread.currentThread().getContextClassLoader();
@@ -498,6 +503,48 @@ public class HttpTargetContext extends AbstractAttachable {
     public void clearTransactionStickiness(String txId) {
         if (txId != null) {
             transactionStickiness.remove(txId);
+            transactionPins.remove(txId);
+        }
+    }
+
+    /**
+     * Returns the node that holds the branch of the given transaction at the given target URI.
+     *
+     * @param txId the transaction key (see {@link HttpStickinessHelper#stickinessKey(int, byte[])}), may be {@code null}
+     * @param target the target URI
+     * @return the pinned node name, or {@code null} if the transaction is not pinned at this URI (yet)
+     */
+    public String getTransactionPin(String txId, URI target) {
+        if (txId == null || target == null) {
+            return null;
+        }
+        final ConcurrentMap<URI, String> pins = transactionPins.get(txId);
+        return pins == null ? null : pins.get(target);
+    }
+
+    /**
+     * Pins the given transaction to a node at the given target URI. The first writer wins: an existing pin is never replaced.
+     *
+     * @param txId the transaction key (see {@link HttpStickinessHelper#stickinessKey(int, byte[])}), may be {@code null}
+     * @param target the target URI
+     * @param node the node name
+     * @return the node the transaction was already pinned to, or {@code null} if this call established the pin
+     */
+    public String setTransactionPin(String txId, URI target, String node) {
+        if (txId == null || target == null || node == null) {
+            return null;
+        }
+        return transactionPins.computeIfAbsent(txId, k -> new ConcurrentHashMap<>()).putIfAbsent(target, node);
+    }
+
+    /**
+     * Forgets the node pins of the given transaction, at every target URI of this context.
+     *
+     * @param txId the transaction key, may be {@code null}
+     */
+    public void clearTransactionPin(String txId) {
+        if (txId != null) {
+            transactionPins.remove(txId);
         }
     }
 

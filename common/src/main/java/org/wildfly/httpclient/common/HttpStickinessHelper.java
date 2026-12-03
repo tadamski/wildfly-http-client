@@ -192,6 +192,15 @@ public class HttpStickinessHelper {
         return strictStickinessResults != null && strictStickinessResults.size() > 0;
     }
 
+    /**
+     * Tells whether the response carries a {@code StrictStickinessResult} that is not {@code success}, i.e. whether
+     * the server refused the request because it was addressed to another node.
+     */
+    public static boolean isStrictStickinessFailure(ClientResponse response) {
+        final HeaderValues results = response.getResponseHeaders().get(STRICT_STICKINESS_RESULT);
+        return results != null && results.size() > 0 && !"success".equals(results.getFirst());
+    }
+
     public static boolean getStrictStickinessResult(ClientResponse response) throws Exception {
         boolean isSticky = false;
         String strictStickinessResult = null;
