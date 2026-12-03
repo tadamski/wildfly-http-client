@@ -649,7 +649,23 @@ final class ServerHandlers {
             // process Cookies and Headers
             Version version = getVersion(exchange);
             if (version.handler() == Version.Handler.VERSION_3) {
-                assert !HttpStickinessHelper.hasEncodedSessionID(exchange) : "incoming session open request has unexpected Cookie";
+                // A transaction-scoped session open carries the JSESSIONID cookie and StrictStickinessHost (the client's
+                // SessionCreationStickinessHandler adds both only inside a transaction), so the cookie is expected here.
+                // The transaction is only deserialized inside the dispatched task below, so this check cannot test for one;
+                // it relies on the header being absent for a non-transactional open, where any node is acceptable.
+                // A misrouted open must be refused before the transaction is imported and before the session is created,
+                // otherwise this node would hold a branch of a transaction that is pinned to another node.
+                String actualHost = System.getProperty("jboss.node.name", "localhost");
+                if (HttpStickinessHelper.hasStrictStickinessHost(exchange)) {
+                    String intendedHost = HttpStickinessHelper.getStrictStickinessHost(exchange);
+                    if (!intendedHost.equals(actualHost)) {
+                        exchange.setStatusCode(io.undertow.util.StatusCodes.OK);
+                        HttpStickinessHelper.addStrictStickinessResult(exchange, "failed");
+                        HttpStickinessHelper.addStrictStickinessHost(exchange, intendedHost);
+                        EjbHttpClientMessages.MESSAGES.infof("Failover attempted on session open with strict stickiness: intended node %s, actual node %s", intendedHost, actualHost);
+                        return;
+                    }
+                }
             } else {
                 Cookie cookie = exchange.getRequestCookie(JSESSIONID_COOKIE_NAME);
                 String sessionAffinity = null;
