@@ -27,6 +27,7 @@ import static org.wildfly.httpclient.common.HeadersHelper.putResponseHeader;
 import static org.wildfly.httpclient.naming.Constants.NAME_PATH_PARAMETER;
 import static org.wildfly.httpclient.naming.Constants.NEW_QUERY_PARAMETER;
 import static org.wildfly.httpclient.naming.Constants.VALUE;
+import static org.wildfly.httpclient.naming.Constants.isStatefulLookupName;
 import static org.wildfly.httpclient.naming.Serializer.deserializeObject;
 import static org.wildfly.httpclient.naming.Serializer.serializeObject;
 
@@ -41,6 +42,7 @@ import org.jboss.marshalling.Unmarshaller;
 import org.wildfly.httpclient.common.AbstractServerHttpHandler;
 import org.wildfly.httpclient.common.ContentType;
 import org.wildfly.httpclient.common.HttpMarshallerFactory;
+import org.wildfly.httpclient.common.HttpStickinessHelper;
 
 import javax.naming.Binding;
 import javax.naming.Context;
@@ -152,7 +154,53 @@ final class ServerHandlers {
 
         @Override
         protected Object doOperation(final HttpServerExchange exchange, final String name) throws NamingException {
-            return ctx.lookup(name);
+            if (!isStatefulLookup(exchange, name)) {
+                return ctx.lookup(name);
+            }
+            // The lookup of a stateful name creates a session on this node. A client inside a transaction names the node that
+            // holds the transaction branch; any other node must refuse before it creates the session, so that no session is
+            // created on a node that the transaction cannot use.
+            // The same default that names this node in the cookie and in the strict stickiness headers of the EJB handlers.
+            final String node = System.getProperty("jboss.node.name", "localhost");
+            final String intendedNode;
+            try {
+                intendedNode = HttpStickinessHelper.getStrictStickinessHost(exchange);
+            } catch (Exception e) {
+                final NamingException ne = new NamingException(e.getMessage());
+                ne.initCause(e);
+                throw ne;
+            }
+            if (intendedNode != null && !intendedNode.equals(node)) {
+                HttpNamingClientMessages.MESSAGES.infof("Lookup of a stateful name refused: intended node %s, actual node %s", intendedNode, node);
+                putResponseHeader(exchange, CONTENT_TYPE, VALUE);
+                HttpStickinessHelper.addStrictStickinessResult(exchange, "failed");
+                HttpStickinessHelper.addStrictStickinessHost(exchange, intendedNode);
+                return null;
+            }
+            final Object result = ctx.lookup(name);
+            // tells a client that is inside a transaction, and has no pin yet, which node holds the session it was given
+            HttpStickinessHelper.addStrictStickinessHost(exchange, node);
+            return result;
+        }
+
+        /**
+         * Undertow's {@code RoutingHandler} ends a path template parameter at a {@code ?} of the decoded path, so the name
+         * that reaches this handler has lost a {@code ?stateful} suffix that the client sent as {@code %3Fstateful}. The
+         * marker is therefore looked for in the request URI as well, which is not decoded.
+         */
+        private static boolean isStatefulLookup(final HttpServerExchange exchange, final String name) {
+            if (isStatefulLookupName(name)) {
+                return true;
+            }
+            final String requestUri = exchange.getRequestURI();
+            if (requestUri == null) {
+                return false;
+            }
+            try {
+                return isStatefulLookupName(URLDecoder.decode(requestUri, UTF_8));
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
         }
     }
 

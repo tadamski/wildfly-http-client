@@ -27,6 +27,7 @@ import static org.wildfly.httpclient.naming.Constants.HTTPS_PORT;
 import static org.wildfly.httpclient.naming.Constants.HTTPS_SCHEME;
 import static org.wildfly.httpclient.naming.Constants.HTTP_PORT;
 import static org.wildfly.httpclient.naming.Constants.VALUE;
+import static org.wildfly.httpclient.naming.Constants.isStatefulLookupName;
 import static org.wildfly.httpclient.naming.RequestType.BIND;
 import static org.wildfly.httpclient.naming.RequestType.CREATE_SUBCONTEXT;
 import static org.wildfly.httpclient.naming.RequestType.DESTROY_SUBCONTEXT;
@@ -39,6 +40,7 @@ import static org.wildfly.httpclient.naming.RequestType.RENAME;
 import static org.wildfly.httpclient.naming.RequestType.UNBIND;
 
 import io.undertow.client.ClientRequest;
+import jakarta.transaction.Transaction;
 import org.jboss.marshalling.Marshaller;
 import org.jboss.marshalling.ObjectResolver;
 import org.jboss.marshalling.Unmarshaller;
@@ -84,6 +86,8 @@ import java.util.concurrent.ExecutionException;
 public class HttpRootContext extends AbstractContext {
 
     private static final int MAX_NOT_FOUND_RETRY = Integer.getInteger("org.wildfly.httpclient.naming.max-retries", 8);
+    // how many times a lookup that a node refused (strict stickiness) is sent again before it fails
+    private static final int MAX_STICKINESS_RETRY = Integer.getInteger("org.wildfly.httpclient.naming.max-stickiness-retries", 8);
 
     private static final AuthenticationContextConfigurationClient CLIENT = doPrivileged(AuthenticationContextConfigurationClient.ACTION);
     private final HttpNamingProvider httpNamingProvider;
@@ -245,14 +249,28 @@ public class HttpRootContext extends AbstractContext {
             RequestBuilder builder = new RequestBuilder(targetContext, requestType).setName(name).setNewName(newName).setObject(object);
             final ClientRequest request = builder.createRequest();
             if (expectedValue) {
-                return performOperation(name1, uri, targetContext, request);
+                // A lookup that creates a stateful session, inside a transaction, must reach the node that holds the
+                // transaction branch. The transaction is read here, on the application thread, not on the I/O thread.
+                final Transaction transaction = requestType == LOOKUP && isStatefulLookupName(name1.toString()) ? TransactionPins.current() : null;
+                final String txKey = transaction == null ? null : TransactionPins.keyOf(transaction);
+                final HttpTargetContext.HttpStickinessHandler stickinessHandler = txKey == null ? null : new TransactionPinHandler(targetContext, uri, transaction, txKey);
+                for (int refused = 0; ; refused++) {
+                    try {
+                        return performOperation(name1, uri, targetContext, refused == 0 ? request : builder.createRequest(), stickinessHandler);
+                    } catch (StrictStickinessRefusedException e) {
+                        if (refused >= MAX_STICKINESS_RETRY) {
+                            throw e;
+                        }
+                        Messages.log.tracef("Provider (%s) refused lookup of \"%s\" (strict stickiness), sending it again", uri, name1);
+                    }
+                }
             }
             performOperation(uri, object, targetContext, request);
             return null;
         }, environment, context, name, object);
     }
 
-    private Object performOperation(Name name, URI providerUri, HttpTargetContext targetContext, ClientRequest request) throws NamingException {
+    private Object performOperation(Name name, URI providerUri, HttpTargetContext targetContext, ClientRequest request, HttpTargetContext.HttpStickinessHandler stickinessHandler) throws NamingException {
         final ProviderEnvironment providerEnvironment = httpNamingProvider.getProviderEnvironment();
         final AuthenticationContext context = providerEnvironment.getAuthenticationContextSupplier().get();
         AuthenticationContextConfigurationClient client = CLIENT;
@@ -273,7 +291,7 @@ public class HttpRootContext extends AbstractContext {
         final Unmarshaller unmarshaller = marshallerFactory.createUnmarshaller(objectResolver, result);
         if (unmarshaller != null) {
             targetContext.sendRequest(request, sslContext, authenticationConfiguration, null,
-                    null,
+                    stickinessHandler,
                     optionalObjectHttpBodyDecoder(unmarshaller, result, httpNamingProvider, getContextClassLoader()),
                     result::completeExceptionally, VALUE, null, true);
         }

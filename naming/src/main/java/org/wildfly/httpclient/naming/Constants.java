@@ -42,6 +42,16 @@ final class Constants {
     static final int HTTP_PORT = 80;
     static final int HTTPS_PORT = 443;
 
+    // a lookup name that asks the server to create a stateful session bean session
+    private static final String STATEFUL_NAME_MARKER = "?stateful";
+
+    /**
+     * Tells whether a lookup of the given name makes the server create a stateful session bean session.
+     */
+    static boolean isStatefulLookupName(final String name) {
+        return name != null && name.contains(STATEFUL_NAME_MARKER);
+    }
+
     private Constants() {
         // forbidden instantiation
     }
