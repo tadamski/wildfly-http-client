@@ -56,6 +56,7 @@ import org.wildfly.httpclient.common.HttpMarshallerFactory;
 import org.wildfly.httpclient.common.HttpStickinessHelper;
 import org.wildfly.httpclient.common.HttpTargetContext;
 import org.wildfly.httpclient.common.WildflyHttpContext;
+import org.wildfly.httpclient.naming.TransactionPins;
 import org.wildfly.httpclient.transaction.XidProvider;
 import org.wildfly.security.auth.client.AuthenticationConfiguration;
 import org.wildfly.security.auth.client.AuthenticationContext;
@@ -229,7 +230,7 @@ class HttpEJBReceiver extends EJBReceiver {
         Marshaller marshaller = createMarshaller(targetContext.getUri(), targetContext.getHttpMarshallerFactory());
         targetContext.sendRequest(request, sslContext, authenticationConfiguration,
                 createSessionHttpBodyEncoder(marshaller, transactionInfo),
-                new SessionCreationStickinessHandler(receiverContext, node2SessionID),
+                new SessionCreationStickinessHandler(receiverContext, node2SessionID, targetContext),
                 emptyHttpBodyDecoder(result, createSessionResponseFunction()),
                 result::completeExceptionally, Constants.EJB_RESPONSE_NEW_SESSION, null);
 
@@ -332,13 +333,15 @@ class HttpEJBReceiver extends EJBReceiver {
     private class SessionCreationStickinessHandler implements HttpTargetContext.HttpStickinessHandler {
         private final EJBReceiverSessionCreationContext receiverSessionCreationContext;
         private final ConcurrentMap<URI, ConcurrentMap<String, String>> node2SessionId;
+        private final HttpTargetContext targetContext;
 
         private final SessionIdGenerator sessionIdGenerator = new SecureRandomSessionIdGenerator();
         private final String clientSessionID = sessionIdGenerator.createSessionId();
 
-        public SessionCreationStickinessHandler(EJBReceiverSessionCreationContext receiverSessionCreationContext, ConcurrentMap<URI, ConcurrentMap<String, String>> node2SessionId) {
+        public SessionCreationStickinessHandler(EJBReceiverSessionCreationContext receiverSessionCreationContext, ConcurrentMap<URI, ConcurrentMap<String, String>> node2SessionId, HttpTargetContext targetContext) {
             this.receiverSessionCreationContext = receiverSessionCreationContext;
             this.node2SessionId = node2SessionId;
+            this.targetContext = targetContext;
         }
 
         @Override
@@ -400,6 +403,10 @@ class HttpEJBReceiver extends EJBReceiver {
                     throw new Exception("Session creation response has no strict stickiness header");
                 }
                 weakAffinity = new URIAffinity(HttpStickinessHelper.createURIAffinityValue(route));
+                // The session lives on the node that answered. Share that node as the pin of the transaction, so that a
+                // lookup of a stateful name in the same transaction (naming client) is sent to the same node.
+                final String node = HttpStickinessHelper.hasStrictStickinessHost(response) ? HttpStickinessHelper.getStrictStickinessHost(response) : route;
+                TransactionPins.pin(targetContext, clientInvocationContext.getTransaction(), uri, node);
             }
 
             if (inTransaction(clientInvocationContext)) {
@@ -445,6 +452,14 @@ class HttpEJBReceiver extends EJBReceiver {
                 // proxy-scoped weak affinity (which is unreliable for SLSBs and leaks across transaction cycles).
                 ConcurrentMap<URI, String> pinMap = getOrCreateTransactionURIMap(context.getTransaction(), TXN_CONFIRMED_STICKINESS_MAP);
                 String route = pinMap.get(uri);
+                // No confirmed pin from an EJB response yet: the naming client may have pinned the transaction to the node that
+                // answered a "?stateful" lookup. That node holds the session, so it is enforced even though no EJB response
+                // (and thus no JSESSIONID cookie for it) was seen.
+                boolean pinnedByNaming = false;
+                if (route == null) {
+                    route = targetContext.getTransactionPin(TransactionPins.keyOf(context.getTransaction()), uri);
+                    pinnedByNaming = route != null;
+                }
                 // On the first call of the transaction there is no confirmed pin yet. For a stateful bean fall back to
                 // the weak affinity (e.g. a node established during SFSB session creation) so that first call still
                 // lands on the session's node; this is best-effort only and is never enforced. A stateless proxy keeps
@@ -457,6 +472,8 @@ class HttpEJBReceiver extends EJBReceiver {
                     String nodeSessionID = HttpStickinessHelper.getSessionIDForNode(node2SessionId, uri, route);
                     if (nodeSessionID != null) {
                         HttpStickinessHelper.addEncodedSessionID(request, nodeSessionID, route);
+                        HttpStickinessHelper.addStrictStickinessHost(request, route);
+                    } else if (pinnedByNaming) {
                         HttpStickinessHelper.addStrictStickinessHost(request, route);
                     }
                 }
@@ -529,6 +546,11 @@ class HttpEJBReceiver extends EJBReceiver {
                     }
                     URIAffinity newAffinity = new URIAffinity(HttpStickinessHelper.createURIAffinityValue(route));
                     context.setWeakAffinity(newAffinity);
+                }
+                // Share the confirmed node with the naming client (a "?stateful" lookup in the same transaction).
+                String confirmedNode = pinMap.get(uri);
+                if (confirmedNode != null) {
+                    TransactionPins.pin(targetContext, context.getTransaction(), uri, confirmedNode);
                 }
             } else if (locator instanceof StatefulEJBLocator) {
                 if (hasSetCookie) {
