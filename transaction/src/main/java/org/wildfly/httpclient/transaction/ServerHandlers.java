@@ -235,6 +235,10 @@ final class ServerHandlers {
 
         @Override
         protected void processRequest(final HttpServerExchange exchange) throws Exception {
+            // This override does not call super.processRequest(), so the check must be repeated here. Without it a
+            // scan addressed to another node would be answered with an empty list, which the coordinator reads as
+            // "nothing in doubt there" and drops its registry entry for the branch.
+            AbstractTransactionHandler.refuseIfAddressedToAnotherNode(exchange);
             putResponseHeader(exchange, CONTENT_TYPE, XID_LIST);
 
             final String flagsString = getRequestHeader(exchange, RECOVERY_FLAGS);
