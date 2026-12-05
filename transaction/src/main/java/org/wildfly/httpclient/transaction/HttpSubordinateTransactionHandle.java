@@ -56,8 +56,8 @@ import java.util.function.Function;
 class HttpSubordinateTransactionHandle implements SubordinateTransactionControl {
 
     // Upper bound for sending one operation again after a node refused it as misdirected: about two seconds.
-    private static final int MISDIRECTED_MAX_ATTEMPTS = 20;
-    private static final long MISDIRECTED_PAUSE_MILLIS = 100;
+    static final int MISDIRECTED_MAX_ATTEMPTS = 20;
+    static final long MISDIRECTED_PAUSE_MILLIS = 100;
 
     private final HttpTargetContext targetContext;
     private final Xid id;
@@ -163,7 +163,7 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
         }
     }
 
-    private static boolean isMisdirected(XAException e) {
+    static boolean isMisdirected(XAException e) {
         return e.errorCode == XAException.XAER_RMFAIL && e.getMessage() != null && e.getMessage().startsWith(MISDIRECTED_REQUEST);
     }
 
@@ -218,9 +218,21 @@ class HttpSubordinateTransactionHandle implements SubordinateTransactionControl 
             this.routeHint = routeHint;
         }
 
+        /**
+         * A handler for a request that belongs to no single transaction, such as a recovery scan, and that names
+         * the node it is meant for. With a {@code null} hint the handler adds nothing, like the no-argument one.
+         */
+        static SubordinateTransactionStickinessHandler forRouteHint(String routeHint) {
+            return new SubordinateTransactionStickinessHandler(null, null, routeHint);
+        }
+
         @Override
         public void prepareRequest(ClientRequest request) {
             if (targetContext == null) {
+                // No transaction to look a route up for: only a hint given by the caller can be sent.
+                if (routeHint != null) {
+                    HttpStickinessHelper.addStrictStickinessHost(request, routeHint);
+                }
                 return;
             }
             String key = HttpStickinessHelper.stickinessKey(xid.getFormatId(), xid.getGlobalTransactionId());

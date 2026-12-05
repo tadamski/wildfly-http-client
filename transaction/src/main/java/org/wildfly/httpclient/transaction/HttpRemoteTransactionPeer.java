@@ -93,6 +93,38 @@ public class HttpRemoteTransactionPeer implements RemoteTransactionPeer {
 
     @Override
     public Xid[] recover(int flag, String parentName) throws XAException {
+        return recover(flag, parentName, null);
+    }
+
+    /**
+     * Implements {@code RemoteTransactionPeer.recover(int, String, String)}, which is newer than the
+     * wildfly-transaction-client this module is compiled against (hence no {@code @Override}; with an older
+     * transaction client it is simply never called).
+     * <p>
+     * A non-{@code null} hint is sent as {@code StrictStickinessHost}, so that the scan is answered by the node that
+     * holds the branch. When a node refuses the scan because it was addressed to another node (a load balancer
+     * ignored the header), the scan is sent again, as {@link HttpSubordinateTransactionHandle} does for the
+     * operations of a transaction; the refusing node closes the connection, so each attempt is balanced afresh.
+     */
+    public Xid[] recover(int flag, String parentName, String routeHint) throws XAException {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return recoverOnce(flag, parentName, routeHint);
+            } catch (XAException e) {
+                if (!HttpSubordinateTransactionHandle.isMisdirected(e) || attempt >= HttpSubordinateTransactionHandle.MISDIRECTED_MAX_ATTEMPTS) {
+                    throw e;
+                }
+            }
+            try {
+                Thread.sleep(HttpSubordinateTransactionHandle.MISDIRECTED_PAUSE_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw HttpRemoteTransactionMessages.MESSAGES.interruptedXA(XAException.XAER_RMERR);
+            }
+        }
+    }
+
+    private Xid[] recoverOnce(int flag, String parentName, String routeHint) throws XAException {
 
         final RequestBuilder builder = new RequestBuilder(targetContext, RequestType.XA_RECOVER).setFlags(flag).setParent(parentName);
         final ClientRequest request = builder.createRequest();
@@ -112,7 +144,7 @@ public class HttpRemoteTransactionPeer implements RemoteTransactionPeer {
         final Unmarshaller unmarshaller = marshallerFactory.createUnmarshaller(result);
         if (unmarshaller != null) {
             targetContext.sendRequest(request, sslContext, authenticationConfiguration, null,
-                    new HttpSubordinateTransactionHandle.SubordinateTransactionStickinessHandler(),
+                    HttpSubordinateTransactionHandle.SubordinateTransactionStickinessHandler.forRouteHint(routeHint),
                     xidArrayHttpBodyDecoder(unmarshaller, result), result::completeExceptionally, XID_LIST, null);
         }
         try {
